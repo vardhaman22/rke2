@@ -153,22 +153,47 @@ function Invoke-HNSRequest {
 # cleanup
 Write-Host "Beginning the uninstall process"
 
+function Stop-ProcessBestEffort () {
+    param(
+        [Parameter(Mandatory = $true)] [string] $Name,
+        [int] $TimeoutSeconds = 60
+    )
+    if (-Not(Get-Process -Name $Name -ErrorAction SilentlyContinue)) {
+        Write-LogInfo "$Name process is not running, skipping"
+        return
+    }
+    Write-LogInfo "$Name process found, stopping now"
+    try {
+        if ($Confirm -eq $false) {
+            Stop-Process -Name $Name -Force -Confirm:$false -ErrorAction Stop
+        } else {
+            Stop-Process -Name $Name -ErrorAction Stop
+        }
+    }
+    catch {
+        # The process may have exited on its own in the meantime
+        Write-LogWarn "Could not stop $Name process gracefully: $($_.Exception.Message)"
+    }
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Process -Name $Name -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
+        Write-LogInfo "Waiting for $Name process to stop"
+        Start-Sleep -Seconds 2
+    }
+    if (Get-Process -Name $Name -ErrorAction SilentlyContinue) {
+        Write-LogWarn "$Name process did not stop within $TimeoutSeconds seconds, terminating it forcefully"
+        & taskkill.exe /F /T /IM "$Name.exe" | Out-Null
+        Start-Sleep -Seconds 2
+    }
+    if (Get-Process -Name $Name -ErrorAction SilentlyContinue) {
+        Add-Failure -Category "process" -Item $Name -Reason "process is still running and could not be terminated"
+    }
+}
+
 function Stop-Processes () {
     $ProcessNames = @('rke2', 'kube-proxy', 'kubelet', 'containerd', 'wins', 'calico-node', 'flanneld')
     foreach ($ProcessName in $ProcessNames) {
-        Write-LogInfo "Checking if $ProcessName process exists"
-        if ((Get-Process -Name $ProcessName -ErrorAction SilentlyContinue)) {
-            Write-LogInfo "$ProcessName process found, stopping now"
-            if ($Confirm -eq $false) {
-                Stop-Process -Name $ProcessName -Force -Confirm:$false
-            } else {
-                Stop-Process -Name $ProcessName
-            }
-            while (-Not(Get-Process -Name $ProcessName).HasExited) {
-                Write-LogInfo "Waiting for $ProcessName process to stop"
-                Start-Sleep -s 5
-            }
-        }
+        Invoke-Step -Category "process" -Name "Stop $ProcessName process" -ScriptBlock { Stop-ProcessBestEffort -Name $ProcessName }
     }
 }
 
@@ -180,31 +205,82 @@ function Remove-FirewallRules () {
     }
 }
 
+function Remove-ServiceBestEffort () {
+    param(
+        [Parameter(Mandatory = $true)] [string] $Name,
+        [int] $TimeoutSeconds = 60
+    )
+    Write-LogInfo "Checking if $Name service exists"
+    $service = Get-Service -Name $Name -ErrorAction SilentlyContinue
+    if (-Not $service) {
+        Write-LogInfo "$Name service does not exist, skipping"
+        return
+    }
+
+    if ($service.Status -ne 'Stopped') {
+        Write-LogInfo "$Name service found, stopping now"
+        try {
+            if ($Confirm -eq $false) {
+                Start-Sleep -Seconds 1
+                Stop-Service -Name $Name -Force -Confirm:$false -ErrorAction Stop
+            } else {
+                Stop-Service -Name $Name -ErrorAction Stop
+            }
+        }
+        catch {
+            Write-LogWarn "Could not stop $Name service gracefully: $($_.Exception.Message)"
+        }
+
+        $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+        while ((Get-Service -Name $Name -ErrorAction SilentlyContinue) -and (Get-Service -Name $Name).Status -ne 'Stopped' -and (Get-Date) -lt $deadline) {
+            Write-LogInfo "Waiting for $Name service to stop"
+            Start-Sleep -Seconds 2
+        }
+
+        $service = Get-Service -Name $Name -ErrorAction SilentlyContinue
+        if ($service -and $service.Status -ne 'Stopped') {
+            Write-LogWarn "$Name service did not stop within $TimeoutSeconds seconds, terminating its process"
+            $serviceProcessId = (Get-CimInstance -ClassName Win32_Service -Filter "Name='$Name'" -ErrorAction SilentlyContinue).ProcessId
+            if ($serviceProcessId) {
+                Stop-Process -Id $serviceProcessId -Force -ErrorAction SilentlyContinue
+                Start-Sleep -Seconds 2
+            }
+            $service = Get-Service -Name $Name -ErrorAction SilentlyContinue
+            if ($service -and $service.Status -ne 'Stopped') {
+                Add-Failure -Category "service" -Item $Name -Reason "service is still $($service.Status) and could not be stopped"
+            }
+        }
+    }
+    else {
+        Write-LogInfo "$Name service is already stopped"
+    }
+
+    if (-Not(Get-Service -Name $Name -ErrorAction SilentlyContinue)) {
+        return
+    }
+    Write-LogInfo "Removing the $Name service ..."
+    try {
+        if (($PSVersionTable.PSVersion.Major) -ge 6) {
+            Remove-Service -Name $Name -ErrorAction Stop
+        }
+        else {
+            sc.exe delete $Name | Out-Null
+            # 1060: service does not exist, 1072: service is already marked for deletion
+            if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 1060 -and $LASTEXITCODE -ne 1072) {
+                throw "sc.exe delete exited with code $LASTEXITCODE"
+            }
+        }
+    }
+    catch {
+        Add-Failure -Category "service" -Item $Name -Reason "could not remove service: $($_.Exception.Message)"
+    }
+}
+
 function Invoke-CleanServices () {
     $ServiceNames = @('rke2', 'wins')
     # clean up wins and rke2 service
     foreach ($ServiceName in $ServiceNames) {
-        Write-LogInfo "Checking if $ServiceName service exists"
-        if ((Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) {
-            Write-LogInfo "$ServiceName service found, stopping now"
-            if ($Confirm -eq $false) {
-	           Start-Sleep -s 1
-               Stop-Service -Name $ServiceName -Force -Confirm:$false
-            } else {
-               Stop-Service -Name $ServiceName
-            }
-            while ((Get-Service -Name $ServiceName).Status -ne 'Stopped') {
-                Write-LogInfo "Waiting for $ServiceName service to stop"
-                Start-Sleep -s 5
-            }
-            Write-LogInfo "$ServiceName service has stopped. Removing the $ServiceName service ..."
-            if (($PSVersionTable.PSVersion.Major) -ge 6) {
-                Remove-Service $ServiceName
-            }
-            else {
-                sc.exe delete $ServiceName
-            }
-        }
+        Invoke-Step -Category "service" -Name "Remove $ServiceName service" -ScriptBlock { Remove-ServiceBestEffort -Name $ServiceName }
     }
 }
 
@@ -321,125 +397,156 @@ function Reset-MachineEnvironment () {
     }
 }
 
+$script:ContainerdAddress = "\\.\\pipe\\containerd-containerd"
+
+function Invoke-Ctr {
+    param (
+        [Parameter(Mandatory = $true)] [string[]] $CtrArgs
+    )
+    $output = & ctr -a $script:ContainerdAddress @CtrArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "ctr $($CtrArgs -join ' ') exited with code $LASTEXITCODE"
+    }
+    # Emit nothing rather than $null so callers can safely wrap the result in @()
+    $output | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+}
+
 function Remove-Containerd () {
-    $CONTAINERD_ADDRESS = "\\.\\pipe\\containerd-containerd"
-    crictl config --set runtime-endpoint="npipe:$CONTAINERD_ADDRESS"
-    function Invoke-Ctr {
-        param (
-            [parameter()]
-            [string]
-            $cmd
-        )
-        $baseCommand = "ctr -a $CONTAINERD_ADDRESS"
-        Invoke-Expression -Command "$(-join $baseCommand,$cmd)"
+    if (-Not(Get-Command ctr -ErrorAction SilentlyContinue)) {
+        Write-LogWarn "ctr was not found in PATH, skipping containerd cleanup"
+        return
     }
 
-    if (ctr) {
-        # We create a lockfile to prevent rke2 service from starting kubelet again
-        Create-Lockfile
-        if ($Confirm -eq $false) {
-            Stop-Process -Name "kubelet" -Force -Confirm:$false
-        } else {
-            Stop-Process -Name "kubelet"
+    if (Get-Command crictl -ErrorAction SilentlyContinue) {
+        & crictl config --set runtime-endpoint="npipe:$script:ContainerdAddress"
+        if ($LASTEXITCODE -ne 0) {
+            Write-LogWarn "Could not configure crictl runtime endpoint (exit code $LASTEXITCODE)"
         }
-        while (-Not(Get-Process -Name "kubelet").HasExited) {
-            Write-LogInfo "Waiting for kubelet process to stop"
-            Start-Sleep -s 5
+    }
+
+    try {
+        Invoke-Ctr -CtrArgs @("version") | Out-Null
+    }
+    catch {
+        Write-LogWarn "containerd is not reachable at $script:ContainerdAddress, skipping containerd cleanup"
+        return
+    }
+
+    # We create a lockfile to prevent rke2 service from starting kubelet again
+    Invoke-Step -Category "file" -Name "Create uninstall lock file" -ScriptBlock { Create-Lockfile }
+    Invoke-Step -Category "process" -Name "Stop kubelet process" -ScriptBlock { Stop-ProcessBestEffort -Name "kubelet" }
+
+    $namespaces = @()
+    try {
+        $namespaces = @(Find-Namespaces)
+    }
+    catch {
+        Write-LogWarn "Could not list containerd namespaces: $($_.Exception.Message)"
+    }
+    if ($namespaces.Count -eq 0) {
+        $namespaces = @('default', 'cattle-system', 'kube-system', 'fleet-default', 'calico-system')
+        Write-LogInfo "Could not find containerd namespaces, will use default list instead:`r`n$namespaces"
+    }
+    foreach ($ns in $namespaces) {
+        $tasks = @(Invoke-Step -Category "containerd" -Name "List tasks in namespace $ns" -ScriptBlock { Find-Tasks $ns })
+        foreach ($task in $tasks) {
+            Invoke-Step -Category "containerd" -Name "Remove task $task in namespace $ns" -ScriptBlock { Remove-Task $ns $task }
         }
-        $namespaces = $(Find-Namespaces)
-        if (-Not($namespaces)) {
-            $ErrorActionPreference = 'SilentlyContinue'
-            $namespaces = @('default', 'cattle-system', 'kube-system', 'fleet-default', 'calico-system')
-            Write-LogInfo "Could not find containerd namespaces, will use default list instead:`r`n$namespaces"
+        $containers = @(Invoke-Step -Category "containerd" -Name "List containers in namespace $ns" -ScriptBlock { Find-ContainersInNamespace $ns })
+        foreach ($container in $containers) {
+            Invoke-Step -Category "containerd" -Name "Remove container $container in namespace $ns" -ScriptBlock { Remove-Container $ns $container }
         }
+        $images = @(Invoke-Step -Category "containerd" -Name "List images in namespace $ns" -ScriptBlock { Find-Images $ns })
+        foreach ($image in $images) {
+            Invoke-Step -Category "containerd" -Name "Remove image $image in namespace $ns" -ScriptBlock { Remove-Image $ns $image }
+        }
+    }
+
+    # Resources in the namespace take a while to disappear. Snapshots are always the last to go.
+    # For 180s, snapshots are checked and namespace won't be removed until snapshots are gone.
+    # If timeout is reached, we will try removing snapshots directly. If that does not work, we stop trying and user is warned
+    $endTime = (Get-Date).AddSeconds(180)
+    Write-Output "Tasks, containers, images and snapshots are being deleted. This may take a while (timeout 180s)"
+    while ($true) {
+        try {
+            $namespaces = @(Find-Namespaces)
+        }
+        catch {
+            Add-Failure -Category "containerd" -Item "namespaces" -Reason "could not verify remaining namespaces: $($_.Exception.Message)"
+            break
+        }
+        if ($namespaces.Count -eq 0) {
+            Write-Output "All containerd resources have been deleted"
+            break
+        }
+
+        if ((Get-Date) -ge $endTime) {
+            Write-Output "Time out waiting for containerd resources to be removed. Trying to remove snapshots directly"
+            foreach ($ns in $namespaces) {
+                $snapshots = @(Invoke-Step -Category "containerd" -Name "List snapshots in namespace $ns" -ScriptBlock { Find-Snapshots $ns })
+                foreach ($snapshot in $snapshots) {
+                    Invoke-Step -Category "containerd" -Name "Remove snapshot $snapshot in namespace $ns" -ScriptBlock { Remove-Snapshot $ns $snapshot }
+                }
+            }
+            # We wait for 20 seconds, try to remove the namespaces again and check one last time
+            Start-Sleep -Seconds 20
+            foreach ($ns in $namespaces) {
+                try { Remove-Namespace $ns } catch { Write-LogWarn "Could not remove containerd namespace ${ns}: $($_.Exception.Message)" }
+            }
+            try {
+                foreach ($ns in @(Find-Namespaces)) {
+                    Add-Failure -Category "containerd" -Item "namespace $ns" -Reason "resources could not be removed. Files under $RKE2_DATA_DIR may not be removable"
+                }
+            }
+            catch {
+                Add-Failure -Category "containerd" -Item "namespaces" -Reason "could not verify remaining namespaces: $($_.Exception.Message)"
+            }
+            break
+        }
+
+        $snapshotsPending = $false
         foreach ($ns in $namespaces) {
-            $tasks = $(Find-Tasks $ns)
-            foreach ($task in $tasks) {
-                Remove-Task $ns $task
-            }
-            $containers = $(Find-ContainersInNamespace $ns)
-            foreach ($container in $containers) {
-                Remove-Container $ns $container
-            }
-
-            $images = $(Find-Images $ns)
-            foreach ($image in $images) {
-                Remove-Image $ns $image
+            $snapshots = @()
+            try { $snapshots = @(Find-Snapshots $ns) } catch { Write-LogWarn "Could not list snapshots in namespace ${ns}: $($_.Exception.Message)" }
+            if ($snapshots.Count -gt 0) {
+                $snapshotsPending = $true
+            } else {
+                try { Remove-Namespace $ns } catch { Write-LogInfo "Could not remove containerd namespace $ns yet, will retry: $($_.Exception.Message)" }
             }
         }
-
-        # Resources in the namespace take a while to disappear. Snapshots are always the last to go.
-        # For 180s, snapshots are checked and namespace won't be removed until snapshots are gone.
-        # If timeout is reached, we will try removing snapshots directly. If that does not work, we stop trying and user is warned
-        $endTime = (Get-Date).AddSeconds(180)
-        Write-Output "Tasks, containers, images and snapshots are being deleted. This may take a while (timeout 180s)"
-        while ($true) {
-            $namespaces = $(Find-Namespaces)
-            # If there are still namespaces and timeout was not reached
-            if ($namespaces -and (Get-Date) -lt $endTime) {
-                foreach ($ns in $namespaces) {
-                    $snapshots = $(Find-Snapshots $ns)
-                    if ($snapshots) {
-                        Write-Output "Snapshots still present. Retrying namespace deletion in 10s..."
-                        Start-Sleep -Seconds 10
-                    } else {
-                        Remove-Namespace $ns
-                    }
-                }
-            # if there are still namespaces and timeout was reached
-            } elseif ($namespaces -and (Get-Date) -ge $endTime) {
-                Write-Output "Warning! Not all resources in containerd namespace $ns were able to be removed. " `
-                "The uninstallation script might not be able to remove all files under $RKE2_DATA_DIR"
-                break
-            # if there are no namespaces
-            } elseif (-not $namespaces) {
-                Write-Output "All containerd resources have been deleted"
-                break
-            }
-            if ((Get-Date) -ge $endTime) {
-                Write-Output "Time out waiting for containerd resources to be removed. Trying to remove snapshots directly"
-                foreach ($ns in $namespaces) {
-                    $snapshots = $(Find-Snapshots $ns)
-                    foreach ($snapshot in $snapshots) {
-                        Remove-Snapshot $ns $snapshot
-                    }
-                    # We wait for 20 seconds, try to remove the namespaces again and iterate one last time
-                    Start-Sleep -Seconds 20
-		            Remove-Namespace $ns
-                }
-            }
+        if ($snapshotsPending) {
+            Write-Output "Snapshots still present. Retrying namespace deletion in 10s..."
+            Start-Sleep -Seconds 10
+        } else {
+            Start-Sleep -Seconds 2
         }
-    }
-    else {
-        Write-LogError "PATH is misconfigured or ctr is missing from PATH"
-        Write-LogWarn "Cannot clean up containerd resources"
     }
 }
 
 function Find-Namespaces () {
-    Invoke-Ctr -cmd "namespace list -q"
+    Invoke-Ctr -CtrArgs @("namespace", "list", "-q")
 }
 
 function Find-ContainersInNamespace() {
     $namespace = $args[0]
-    Invoke-Ctr -cmd "-n $namespace container list -q"
+    Invoke-Ctr -CtrArgs @("-n", $namespace, "container", "list", "-q")
 }
 
 function Find-Tasks() {
     $namespace = $args[0]
-    Invoke-Ctr -cmd "-n $namespace task list -q"
+    Invoke-Ctr -CtrArgs @("-n", $namespace, "task", "list", "-q")
 }
 
 function Find-Images() {
     $namespace = $args[0]
-    Invoke-Ctr -cmd "-n $namespace image list -q"
+    Invoke-Ctr -CtrArgs @("-n", $namespace, "image", "list", "-q")
 }
 
 # The snapshots list does not have option "-q" to list only the keys
 function Find-Snapshots() {
     $namespace = $args[0]
     # We skip the first line which is the header KEY
-    Invoke-Ctr -cmd "-n $namespace snapshot list" | Select-Object -Skip 1 | ForEach-Object {
+    Invoke-Ctr -CtrArgs @("-n", $namespace, "snapshot", "list") | Select-Object -Skip 1 | ForEach-Object {
         ($_ -split '\s+')[0]
     }
 }
@@ -447,30 +554,30 @@ function Find-Snapshots() {
 function Remove-Image() {
     $namespace = $args[0]
     $image = $args[1]
-    Invoke-Ctr -cmd "-n $namespace image rm $image"
+    Invoke-Ctr -CtrArgs @("-n", $namespace, "image", "rm", $image)
 }
 
 function Remove-Task() {
     $namespace = $args[0]
     $task = $args[1]
-    Invoke-Ctr -cmd "-n $namespace task delete --force $task"
+    Invoke-Ctr -CtrArgs @("-n", $namespace, "task", "delete", "--force", $task)
 }
 
 function Remove-Container() {
     $namespace = $args[0]
     $container = $args[1]
-    Invoke-Ctr -cmd "-n $namespace container delete $container"
+    Invoke-Ctr -CtrArgs @("-n", $namespace, "container", "delete", $container)
 }
 
 function Remove-Namespace() {
     $namespace = $args[0]
-    Invoke-Ctr -cmd "namespace remove $namespace"
+    Invoke-Ctr -CtrArgs @("namespace", "remove", $namespace)
 }
 
 function Remove-Snapshot() {
     $namespace = $args[0]
     $snapshot = $args[1]
-    Invoke-Ctr -cmd "-n $namespace snapshot delete $snapshot"
+    Invoke-Ctr -CtrArgs @("-n", $namespace, "snapshot", "delete", $snapshot)
 }
 
 function Create-Lockfile() {
@@ -480,11 +587,8 @@ function Create-Lockfile() {
         $executablePath = $command.Source
         $dataBinDirDirectory = Split-Path -Parent $executablePath
         $lockFilePath = Join-Path -Path $dataBinDirDirectory -ChildPath "rke2-uninstall.lock"
-        if ($Confirm -eq $false) {
-            New-Item -ItemType File -Path $lockFilePath -Force -Confirm:$false
-        } else {
-            New-Item -ItemType File -Path $lockFilePath
-        }
+        # -Force so that a lock file left by a previous run does not fail the step
+        New-Item -ItemType File -Path $lockFilePath -Force -Confirm:$false | Out-Null
     } else {
     # ctr should exist at this point but just in case we add this log
         Write-Host "ctr.exe not found, container cleanup and RKE2 uninstallation is unlikely to succeed."
