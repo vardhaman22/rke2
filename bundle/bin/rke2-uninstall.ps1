@@ -134,16 +134,16 @@ function Invoke-HNSRequest {
     $output = @()
     if ($response) {
         try {
-            $output = ($response | ConvertFrom-Json)
-            if ($output.Error) {
-                Write-LogError $output;
-            }
-            else {
-                $output = $output.Output;
-            }
+            $parsed = ($response | ConvertFrom-Json)
         }
         catch {
-            Write-LogError $_.
+            throw "Could not parse the HNS response for $Method ${hnsPath}: $($_.Exception.Message)"
+        }
+        if ($parsed.PSObject.Properties['Error'] -and $parsed.Error) {
+            throw "HNS $Method $hnsPath failed: $($parsed.Error)"
+        }
+        if ($parsed.PSObject.Properties['Output']) {
+            $output = $parsed.Output
         }
     }
 
@@ -284,78 +284,205 @@ function Invoke-CleanServices () {
     }
 }
 
+function Invoke-HnsDiagDelete () {
+    param(
+        [Parameter(Mandatory = $true)] [string] $Type,
+        [Parameter(Mandatory = $true)] [string] $Id
+    )
+    & hnsdiag delete $Type $Id
+    if ($LASTEXITCODE -ne 0) {
+        throw "hnsdiag delete $Type $Id exited with code $LASTEXITCODE"
+    }
+}
+
+# Every HNS resource is removed in its own step so that one failure does not prevent the rest from being cleaned
 function Reset-HNS () {
-    try {
-        Get-HnsNetwork | Where-Object { $_.Name -eq 'Calico' -or $_.Name -eq 'vxlan0' -or $_.Name -eq 'nat' -or $_.Name -eq 'External' -or $_.Name -eq 'flannel.4096' } | Select-Object Name, ID | ForEach-Object {
-            Write-LogInfo "Cleaning up HnsNetwork $($_.Name) ..."
-            hnsdiag delete networks $($_.ID)
-        }
+    $hasHnsCommands = [bool](Get-Command Get-HnsNetwork -ErrorAction SilentlyContinue)
+    $hasHnsdiag = [bool](Get-Command hnsdiag -ErrorAction SilentlyContinue)
+    if (-Not $hasHnsCommands) {
+        Write-LogWarn "HNS PowerShell commands are not available, skipping HNS networks, endpoints and namespaces"
+    }
+    if (-Not $hasHnsdiag) {
+        Write-LogWarn "hnsdiag was not found in PATH, skipping HNS networks, endpoints and namespaces"
+    }
 
-        Invoke-HNSRequest -Method "GET" -Type "policylists" | Where-Object { -not [string]::IsNullOrEmpty($_.Id) } | ForEach-Object {
-            Write-LogInfo "Cleaning up HNSPolicyList $($_.ID) ..."
-            Invoke-HNSRequest -Method "DELETE" -Type "policylists" -Id ($_.ID)
-        }
-
-        Get-HnsEndpoint  | Select-Object Name, ID | ForEach-Object {
-            Write-LogInfo "Cleaning up HnsEndpoint $($_.Name) ..."
-            hnsdiag delete endpoints $($_.ID)
-        }
-    
-        Get-HnsNamespace  | Select-Object ID | ForEach-Object {
-            Write-LogInfo "Cleaning up HnsEndpoint $($_.ID) ..."
-            hnsdiag delete namespace $($_.ID)
+    if ($hasHnsCommands -and $hasHnsdiag) {
+        $networks = @(Invoke-Step -Category "hns" -Name "List HNS networks" -ScriptBlock {
+            Get-HnsNetwork | Where-Object { $_.Name -eq 'Calico' -or $_.Name -eq 'vxlan0' -or $_.Name -eq 'nat' -or $_.Name -eq 'External' -or $_.Name -eq 'flannel.4096' } | Select-Object Name, ID
+        })
+        foreach ($network in $networks) {
+            Invoke-Step -Category "hns" -Name "Remove HnsNetwork $($network.Name)" -ScriptBlock {
+                Write-LogInfo "Cleaning up HnsNetwork $($network.Name) ..."
+                Invoke-HnsDiagDelete -Type "networks" -Id $network.ID
+            }
         }
     }
-    catch {
-        Write-LogWarn "Could not clean: $($_)"
-    }   
+
+    $policyLists = @(Invoke-Step -Category "hns" -Name "List HNS policy lists" -ScriptBlock {
+        Invoke-HNSRequest -Method "GET" -Type "policylists" | Where-Object { -not [string]::IsNullOrEmpty($_.Id) }
+    })
+    foreach ($policyList in $policyLists) {
+        Invoke-Step -Category "hns" -Name "Remove HNSPolicyList $($policyList.ID)" -ScriptBlock {
+            Write-LogInfo "Cleaning up HNSPolicyList $($policyList.ID) ..."
+            Invoke-HNSRequest -Method "DELETE" -Type "policylists" -Id ($policyList.ID)
+        }
+    }
+
+    if ($hasHnsCommands -and $hasHnsdiag) {
+        $endpoints = @(Invoke-Step -Category "hns" -Name "List HNS endpoints" -ScriptBlock {
+            Get-HnsEndpoint | Select-Object Name, ID
+        })
+        foreach ($endpoint in $endpoints) {
+            Invoke-Step -Category "hns" -Name "Remove HnsEndpoint $($endpoint.Name)" -ScriptBlock {
+                Write-LogInfo "Cleaning up HnsEndpoint $($endpoint.Name) ..."
+                Invoke-HnsDiagDelete -Type "endpoints" -Id $endpoint.ID
+            }
+        }
+
+        $hnsNamespaces = @(Invoke-Step -Category "hns" -Name "List HNS namespaces" -ScriptBlock {
+            Get-HnsNamespace | Select-Object ID
+        })
+        foreach ($hnsNamespace in $hnsNamespaces) {
+            Invoke-Step -Category "hns" -Name "Remove HnsNamespace $($hnsNamespace.ID)" -ScriptBlock {
+                Write-LogInfo "Cleaning up HnsNamespace $($hnsNamespace.ID) ..."
+                Invoke-HnsDiagDelete -Type "namespace" -Id $hnsNamespace.ID
+            }
+        }
+    }
+}
+
+# Returns the normalized absolute path, or $null if the path is empty or unsafe to remove recursively
+function Resolve-CleanupPath () {
+    param(
+        [AllowEmptyString()] [AllowNull()] [string] $Path
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return $null
+    }
+    $normalized = ($Path.Trim() -replace '/', '\')
+    if ($normalized -notmatch '^[A-Za-z]:\\') {
+        Write-LogWarn "Skipping $Path, it is not an absolute path"
+        Add-Failure -Category "file" -Item $Path -Reason "skipped, not an absolute path"
+        return $null
+    }
+    $normalized = $normalized.TrimEnd('\')
+    if ($normalized -match '^[A-Za-z]:$') {
+        Write-LogWarn "Skipping $Path, refusing to remove a drive root"
+        Add-Failure -Category "file" -Item $Path -Reason "skipped, refusing to remove a drive root"
+        return $null
+    }
+    if (($normalized -split '\\') -contains '..' -or ($normalized -split '\\') -contains '.') {
+        Write-LogWarn "Skipping $Path, it contains relative path components"
+        Add-Failure -Category "file" -Item $Path -Reason "skipped, contains relative path components"
+        return $null
+    }
+    $protectedPaths = @(
+        [Environment]::GetEnvironmentVariable('SystemRoot'),
+        [Environment]::GetEnvironmentVariable('ProgramFiles'),
+        [Environment]::GetEnvironmentVariable('ProgramFiles(x86)'),
+        [Environment]::GetEnvironmentVariable('ProgramData'),
+        (Join-Path -Path ([Environment]::GetEnvironmentVariable('SystemDrive')) -ChildPath 'Users')
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { ($_ -replace '/', '\').TrimEnd('\') }
+    if ($protectedPaths -contains $normalized) {
+        Write-LogWarn "Skipping $Path, refusing to remove a protected system directory"
+        Add-Failure -Category "file" -Item $Path -Reason "skipped, refusing to remove a protected system directory"
+        return $null
+    }
+    return $normalized
+}
+
+# Removes a directory tree on a best-effort basis. Locked items are retried and then reported individually.
+function Remove-PathBestEffort () {
+    param(
+        [Parameter(Mandatory = $true)] [string] $Path,
+        [int] $Retries = 2,
+        [int] $MaxReportedItems = 25
+    )
+    Write-LogInfo "Cleaning $Path..."
+    if (-Not(Test-Path -LiteralPath $Path)) {
+        Write-LogInfo "$Path does not exist, moving on"
+        return
+    }
+
+    # Reparse points (symlinks, junctions) are deleted first so that the recursive removal never follows them
+    $root = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($root -and ($root.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        try { $root.Delete() } catch { Write-LogWarn "Could not remove link ${Path}: $($_.Exception.Message)" }
+    }
+    else {
+        $reparsePoints = @(Get-ChildItem -LiteralPath $Path -Recurse -Force -Attributes ReparsePoint -ErrorAction SilentlyContinue)
+        foreach ($reparsePoint in $reparsePoints) {
+            try { $reparsePoint.Delete() } catch { Write-LogWarn "Could not remove link $($reparsePoint.FullName): $($_.Exception.Message)" }
+        }
+    }
+
+    $removalErrors = $null
+    for ($attempt = 0; $attempt -le $Retries; $attempt++) {
+        if (-Not(Test-Path -LiteralPath $Path)) {
+            return
+        }
+        if ($attempt -gt 0) {
+            Write-LogInfo "Some items under $Path could not be removed, retrying in 3s ($attempt/$Retries)..."
+            Start-Sleep -Seconds 3
+        }
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue -ErrorVariable removalErrors
+    }
+    if (-Not(Test-Path -LiteralPath $Path)) {
+        return
+    }
+
+    $reasons = @{}
+    foreach ($removalError in @($removalErrors)) {
+        if ($removalError -and $removalError.TargetObject) {
+            $reasons["$($removalError.TargetObject)"] = $removalError.Exception.Message
+        }
+    }
+    # Directories are only reported when nothing inside them is left, otherwise their own failure is just a consequence
+    $remaining = @(Get-ChildItem -LiteralPath $Path -Recurse -Force -File -ErrorAction SilentlyContinue)
+    if ($remaining.Count -eq 0) {
+        $remaining = @(Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue)
+    }
+    foreach ($item in ($remaining | Select-Object -First $MaxReportedItems)) {
+        $reason = if ($reasons.ContainsKey($item.FullName)) { $reasons[$item.FullName] } else { "could not be removed, it may be locked by another process" }
+        Write-LogWarn "Could not remove $($item.FullName): $reason"
+        Add-Failure -Category "file" -Item $item.FullName -Reason $reason
+    }
+    if ($remaining.Count -gt $MaxReportedItems) {
+        $more = $remaining.Count - $MaxReportedItems
+        Add-Failure -Category "file" -Item $Path -Reason "and $more more item(s) could not be removed"
+    }
 }
 
 # clean up data
 function Remove-Data () {
     $cleanDirs = @("c:/usr", "c:/etc", "c:/run", "c:/var")
-    foreach ($dir in $cleanDirs) {
-        Write-LogInfo "Cleaning $dir..."
-        if (Test-Path $dir) {
-            $symLinkCheck = "Get-ChildItem -Path $dir -Recurse -Attributes ReparsePoint"
-            if ($symLinkCheck) {
-                Get-ChildItem -Path $dir -Recurse -Attributes ReparsePoint | ForEach-Object { $_.Delete() }
-            }
-            Remove-Item -Path $dir -Recurse -Force -ErrorAction SilentlyContinue
+    # Custom locations configured through the environment can live outside of the default directories
+    $customDirs = @($env:CATTLE_AGENT_BIN_PREFIX, $env:CATTLE_AGENT_VAR_DIR, $env:CATTLE_AGENT_CONFIG_DIR, $RKE2_DATA_DIR)
+    $seen = @{}
+    foreach ($dir in ($cleanDirs + $customDirs)) {
+        $resolved = Resolve-CleanupPath -Path $dir
+        if (-Not $resolved -or $seen.ContainsKey($resolved.ToLowerInvariant())) {
+            continue
         }
-        else {
-            Write-LogInfo "$dir is empty, moving on"
-        }
-    }
-    $cleanCustomDirs = @("$env:CATTLE_AGENT_BIN_PREFIX", "$env:CATTLE_AGENT_VAR_DIR", "$env:CATTLE_AGENT_CONFIG_DIR")
-    if ($cleanCustomDirs) {
-        $ErrorActionPreference = 'SilentlyContinue'
-        foreach ($dirs in $cleanCustomDirs) {
-            if ($dirs.Contains("/")) {
-                $dirs = $dirs -Replace "/", "\"
-            }
-            $dirs = $dirs.Substring(0, $dirs.IndexOf('\'))
-            Write-LogInfo "Cleaning $dirs..."
-            if (Test-Path $dirs) {
-                $symLinkCheck = "Get-ChildItem -Path $dirs -Recurse -Attributes ReparsePoint"
-                if ($symLinkCheck) {
-                    Get-ChildItem -Path $dirs -Recurse -Attributes ReparsePoint | ForEach-Object { $_.Delete() }
-                }
-                Remove-Item -Path $dirs -Recurse -Force -ErrorAction SilentlyContinue
-            }
-            else {
-                Write-LogInfo "$dirs is empty, moving on"
-            }
-        }
+        $seen[$resolved.ToLowerInvariant()] = $true
+        Invoke-Step -Category "file" -Name "Remove $resolved" -ScriptBlock { Remove-PathBestEffort -Path $resolved }
     }
 }
 
 function Remove-TempData () {
     Write-LogInfo "Cleaning Temp Install Directory..."
-    if (Test-Path -Path C:\Users\Administrator\AppData\Local\Temp\rke2-install) {
-        Remove-Item -Force -Recurse C:\Users\Administrator\AppData\Local\Temp\rke2-install | Out-Null
+    $tempRoots = @($env:TMP, $env:TEMP, "C:\Users\Administrator\AppData\Local\Temp") | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+    $seen = @{}
+    foreach ($tempRoot in $tempRoots) {
+        $tempInstallDir = Join-Path -Path $tempRoot -ChildPath "rke2-install"
+        if ($seen.ContainsKey($tempInstallDir.ToLowerInvariant())) {
+            continue
+        }
+        $seen[$tempInstallDir.ToLowerInvariant()] = $true
+        Invoke-Step -Category "file" -Name "Remove $tempInstallDir" -ScriptBlock { Remove-PathBestEffort -Path $tempInstallDir }
     }
 }
+
 
 function Reset-Environment () {
     $customVars = @('CATTLE_AGENT_BINARY_URL', 'CATTLE_AGENT_CONFIG_DIR', 'CATTLE_AGENT_BIN_PREFIX', 'CATTLE_AGENT_LOGLEVEL', 'CATTLE_AGENT_VAR_DIR', 'CATTLE_CA_CHECKSUM', 'CATTLE_ID', 'CATTLE_LABELS', 'CATTLE_PRESERVE_WORKDIR', 'CATTLE_REMOTE_ENABLED', 'CATTLE_RKE2_VERSION', 'CATTLE_ROLE_CONTROLPLANE', 'CATTLE_ROLE_ETCD', 'CATTLE_ROLE_WORKER', 'CATTLE_SERVER', 'CATTLE_SERVER_CHECKSUM', 'CATTLE_TOKEN', 'RANCHER_CERT', 'RKE2_RESOLV_CONF', 'RKE2_PATH' )
