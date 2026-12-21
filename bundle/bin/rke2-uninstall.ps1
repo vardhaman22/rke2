@@ -85,14 +85,37 @@ function Invoke-Step {
 }
 
 function Write-FailureSummary {
+    Write-Host ""
+    Write-Host "==================== Uninstall summary ===================="
     if ($script:Failures.Count -eq 0) {
-        Write-LogInfo "Uninstall completed without errors"
+        Write-LogInfo "All cleanup steps completed without errors"
         return
     }
-    Write-LogWarn "Uninstall completed with $($script:Failures.Count) item(s) that need manual follow-up:"
-    foreach ($failure in $script:Failures) {
-        Write-Host ("  [{0}] {1}: {2}" -f $failure.Category, $failure.Item, $failure.Reason)
+    Write-LogWarn "$($script:Failures.Count) item(s) could not be cleaned up and need manual follow-up:"
+    $categoryTitles = [ordered]@{
+        containerd  = "Containerd resources"
+        process     = "Processes"
+        service     = "Services"
+        file        = "Files and directories"
+        firewall    = "Firewall rules"
+        environment = "Environment variables"
+        hns         = "HNS resources"
     }
+    $categories = @($categoryTitles.Keys) + @($script:Failures | ForEach-Object { $_.Category } | Where-Object { -not $categoryTitles.Contains($_) } | Select-Object -Unique)
+    foreach ($category in $categories) {
+        $items = @($script:Failures | Where-Object { $_.Category -eq $category })
+        if ($items.Count -eq 0) {
+            continue
+        }
+        $title = if ($categoryTitles.Contains($category)) { $categoryTitles[$category] } else { $category }
+        Write-Host ""
+        Write-Host "$title ($($items.Count)):"
+        foreach ($failure in $items) {
+            Write-Host "  - $($failure.Item): $($failure.Reason)"
+        }
+    }
+    Write-Host ""
+    Write-LogWarn "Resolve the items above manually (for example stop the processes locking files, or reboot the node) and re-run this script. It is safe to run repeatedly."
 }
 
 function Get-VmComputeNativeMethods() {
@@ -484,43 +507,30 @@ function Remove-TempData () {
 }
 
 
-function Reset-Environment () {
-    $customVars = @('CATTLE_AGENT_BINARY_URL', 'CATTLE_AGENT_CONFIG_DIR', 'CATTLE_AGENT_BIN_PREFIX', 'CATTLE_AGENT_LOGLEVEL', 'CATTLE_AGENT_VAR_DIR', 'CATTLE_CA_CHECKSUM', 'CATTLE_ID', 'CATTLE_LABELS', 'CATTLE_PRESERVE_WORKDIR', 'CATTLE_REMOTE_ENABLED', 'CATTLE_RKE2_VERSION', 'CATTLE_ROLE_CONTROLPLANE', 'CATTLE_ROLE_ETCD', 'CATTLE_ROLE_WORKER', 'CATTLE_SERVER', 'CATTLE_SERVER_CHECKSUM', 'CATTLE_TOKEN', 'RANCHER_CERT', 'RKE2_RESOLV_CONF', 'RKE2_PATH' )
-    Write-LogInfo "Cleaning RKE2 Environment Variables"
+function Clear-EnvironmentVariable () {
+    param(
+        [Parameter(Mandatory = $true)] [string] $Name,
+        [Parameter(Mandatory = $true)] [ValidateSet('Process', 'User', 'Machine')] [string] $Scope
+    )
     try {
-        ForEach ($v in $customVars) {
-            if ([Environment]::GetEnvironmentVariable($v, "Process")) {
-                Write-LogInfo "Cleaning $v"
-                [Environment]::SetEnvironmentVariable($v, $null, "Process")
-            }
-            if ([Environment]::GetEnvironmentVariable($v, "User")) {
-                Write-LogInfo "Cleaning $v"
-                [Environment]::SetEnvironmentVariable($v, $null, "User")
-            }
+        if ([Environment]::GetEnvironmentVariable($Name, $Scope)) {
+            Write-LogInfo "Cleaning $Name ($Scope)"
+            [Environment]::SetEnvironmentVariable($Name, $null, $Scope)
         }
     }
     catch {
-        Write-LogWarn "Could not reset environment variables: $($_)"
+        Write-LogWarn "Could not clean $Name ($Scope): $($_.Exception.Message)"
+        Add-Failure -Category "environment" -Item "$Name ($Scope)" -Reason $_.Exception.Message
     }
 }
 
-function Reset-MachineEnvironment () {
-    $customMachineVars = @('CATTLE_AGENT_VAR_DIR', 'CATTLE_AGENT_CONFIG_DIR', 'CATTLE_AGENT_BIN_PREFIX')
-    Write-LogInfo "Cleaning RKE2 Machine Environment Variables"
-    try {
-        ForEach ($v in $customMachineVars) {
-            if ([Environment]::GetEnvironmentVariable($v, "Machine")) {
-                Write-LogInfo "Cleaning $v"
-                [Environment]::SetEnvironmentVariable($v, $null, "Machine")
-            }
-            if ([Environment]::GetEnvironmentVariable($v, "User")) {
-                Write-LogInfo "Cleaning $v"
-                [Environment]::SetEnvironmentVariable($v, $null, "User")
-            }
+function Reset-Environment () {
+    $customVars = @('CATTLE_AGENT_BINARY_URL', 'CATTLE_AGENT_CONFIG_DIR', 'CATTLE_AGENT_BIN_PREFIX', 'CATTLE_AGENT_LOGLEVEL', 'CATTLE_AGENT_VAR_DIR', 'CATTLE_CA_CHECKSUM', 'CATTLE_ID', 'CATTLE_LABELS', 'CATTLE_PRESERVE_WORKDIR', 'CATTLE_REMOTE_ENABLED', 'CATTLE_RKE2_VERSION', 'CATTLE_ROLE_CONTROLPLANE', 'CATTLE_ROLE_ETCD', 'CATTLE_ROLE_WORKER', 'CATTLE_SERVER', 'CATTLE_SERVER_CHECKSUM', 'CATTLE_TOKEN', 'RANCHER_CERT', 'RKE2_RESOLV_CONF', 'RKE2_PATH' )
+    Write-LogInfo "Cleaning RKE2 Environment Variables"
+    foreach ($v in $customVars) {
+        foreach ($scope in @('Process', 'User', 'Machine')) {
+            Clear-EnvironmentVariable -Name $v -Scope $scope
         }
-    }
-    catch {
-        Write-LogWarn "Could not reset machine environment variable: $($_)"
     }
 }
 
@@ -731,7 +741,6 @@ function Invoke-Rke2Uninstall () {
     Invoke-Step -Category "file" -Name "Remove RKE2 data directories" -ScriptBlock { Remove-Data }
     Invoke-Step -Category "file" -Name "Remove temp install directory" -ScriptBlock { Remove-TempData }
     Invoke-Step -Category "environment" -Name "Reset environment variables" -ScriptBlock { Reset-Environment }
-    Invoke-Step -Category "environment" -Name "Reset machine environment variables" -ScriptBlock { Reset-MachineEnvironment }
     Write-LogInfo "HNS will be cleaned next, temporary network disruption may occur. HNS cleanup is the final step."
     Invoke-Step -Category "hns" -Name "Reset HNS" -ScriptBlock { Reset-HNS }
     Write-FailureSummary
