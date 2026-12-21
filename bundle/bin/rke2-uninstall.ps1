@@ -20,7 +20,7 @@ Param(
     [bool]$Confirm = $True
 )
 
-$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Continue'
 $WarningPreference = 'SilentlyContinue'
 $VerbosePreference = 'SilentlyContinue'
 $DebugPreference = 'SilentlyContinue'
@@ -48,6 +48,51 @@ function Write-LogFatal {
     Write-Host -NoNewline -ForegroundColor DarkRed "FATA: "
     Write-Host -ForegroundColor Gray ("{0,-44}" -f ($args -join " "))
     exit 255
+}
+
+# Items that could not be cleaned up, reported in the summary at the end of the run
+$script:Failures = New-Object System.Collections.Generic.List[object]
+
+function Add-Failure {
+    param(
+        [Parameter(Mandatory = $true)] [string] $Category,
+        [Parameter(Mandatory = $true)] [string] $Item,
+        [Parameter(Mandatory = $true)] [string] $Reason
+    )
+    $script:Failures.Add([pscustomobject]@{ Category = $Category; Item = $Item; Reason = $Reason })
+}
+
+# Runs a cleanup step so that a terminating error in it is recorded and does not stop the remaining steps
+function Invoke-Step {
+    param(
+        [Parameter(Mandatory = $true)] [string] $Category,
+        [Parameter(Mandatory = $true)] [string] $Name,
+        [Parameter(Mandatory = $true)] [scriptblock] $ScriptBlock
+    )
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Stop'
+    try {
+        & $ScriptBlock
+    }
+    catch {
+        $reason = "$($_.Exception.Message)".Trim()
+        Write-LogWarn "$Name failed: $reason"
+        Add-Failure -Category $Category -Item $Name -Reason $reason
+    }
+    finally {
+        $ErrorActionPreference = $previousPreference
+    }
+}
+
+function Write-FailureSummary {
+    if ($script:Failures.Count -eq 0) {
+        Write-LogInfo "Uninstall completed without errors"
+        return
+    }
+    Write-LogWarn "Uninstall completed with $($script:Failures.Count) item(s) that need manual follow-up:"
+    foreach ($failure in $script:Failures) {
+        Write-Host ("  [{0}] {1}: {2}" -f $failure.Category, $failure.Item, $failure.Reason)
+    }
 }
 
 function Get-VmComputeNativeMethods() {
@@ -128,9 +173,11 @@ function Stop-Processes () {
 }
 
 # clean up firewall rules
-Get-NetFirewallRule -PolicyStore ActiveStore -Name "rke2*" -ErrorAction Ignore | ForEach-Object {
-    Write-LogInfo "Cleaning up firewall rule $($_.Name) ..."
-    $_ | Remove-NetFirewallRule -ErrorAction Ignore | Out-Null
+function Remove-FirewallRules () {
+    Get-NetFirewallRule -PolicyStore ActiveStore -Name "rke2*" -ErrorAction Ignore | ForEach-Object {
+        Write-LogInfo "Cleaning up firewall rule $($_.Name) ..."
+        $_ | Remove-NetFirewallRule -ErrorAction Ignore | Out-Null
+    }
 }
 
 function Invoke-CleanServices () {
@@ -446,15 +493,17 @@ function Create-Lockfile() {
 
 function Invoke-Rke2Uninstall () {
     $env:PATH += ";$env:CATTLE_AGENT_BIN_PREFIX/bin/;$RKE2_DATA_DIR/bin"
-    Remove-Containerd
-    Stop-Processes
-    Invoke-CleanServices
-    Remove-Data
-    Remove-TempData
-    Reset-Environment
-    Reset-MachineEnvironment
+    Invoke-Step -Category "firewall" -Name "Remove firewall rules" -ScriptBlock { Remove-FirewallRules }
+    Invoke-Step -Category "containerd" -Name "Clean containerd resources" -ScriptBlock { Remove-Containerd }
+    Invoke-Step -Category "process" -Name "Stop RKE2 processes" -ScriptBlock { Stop-Processes }
+    Invoke-Step -Category "service" -Name "Remove RKE2 services" -ScriptBlock { Invoke-CleanServices }
+    Invoke-Step -Category "file" -Name "Remove RKE2 data directories" -ScriptBlock { Remove-Data }
+    Invoke-Step -Category "file" -Name "Remove temp install directory" -ScriptBlock { Remove-TempData }
+    Invoke-Step -Category "environment" -Name "Reset environment variables" -ScriptBlock { Reset-Environment }
+    Invoke-Step -Category "environment" -Name "Reset machine environment variables" -ScriptBlock { Reset-MachineEnvironment }
     Write-LogInfo "HNS will be cleaned next, temporary network disruption may occur. HNS cleanup is the final step."
-    Reset-HNS
+    Invoke-Step -Category "hns" -Name "Reset HNS" -ScriptBlock { Reset-HNS }
+    Write-FailureSummary
     Write-LogInfo "Finished!"
 }
 
